@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>ASCII dal vivo</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#11151c">
+<style>
+:root{--fondo:#11151c;--luce:#fff3da;--ombra:#8fa0bd;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--fondo);color:var(--luce);overflow:hidden;
+  font:17px/1.45 ui-monospace,Menlo,Consolas,"Roboto Mono",monospace;-webkit-tap-highlight-color:transparent}
+#schermo{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:manipulation}
+video{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;top:0;left:0}
+button{font:inherit;color:inherit;border:0;cursor:pointer;min-height:48px;border-radius:4px}
+:focus-visible{outline:3px solid #7fb2ff;outline-offset:3px}
+[hidden]{display:none!important}
+
+#avvio{position:fixed;inset:auto 0 0 0;padding:72px 24px calc(28px + env(safe-area-inset-bottom));
+  background:linear-gradient(transparent,var(--fondo) 64px)}
+#avvio>*{max-width:30em;margin-inline:auto}
+h1{font-size:clamp(34px,10vw,52px);line-height:1.02;letter-spacing:-.03em;margin:0 auto 12px;font-weight:700}
+p{margin:0 auto 20px;color:#c9d3e4;text-wrap:pretty}
+#accendi{display:block;width:100%;background:var(--luce);color:#11151c;font-weight:700;padding:14px 20px}
+#accendi:disabled{opacity:.6}
+#errore{color:#ffb3a1;margin:14px auto 0}
+#errore:empty{display:none}
+
+#comandi{position:fixed;inset:auto 0 0 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;
+  padding:12px 16px calc(14px + env(safe-area-inset-bottom));background:rgba(17,21,28,.88);transition:transform .25s}
+#comandi.giu{transform:translateY(110%);visibility:hidden;transition:transform .25s,visibility 0s .25s}
+label{display:flex;align-items:center;gap:12px;flex:1 1 220px;max-width:420px;min-height:48px;font-size:15px}
+input[type=range]{flex:1;min-width:0;height:44px;accent-color:var(--luce)}
+#comandi button{background:#2a3342;padding:0 16px;font-size:15px}
+#comandi button[aria-pressed=true]{background:var(--luce);color:#11151c}
+#nota{flex-basis:100%;margin:0;text-align:center;font-size:13px;color:var(--ombra)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="schermo" aria-label="Immagine della fotocamera disegnata con caratteri"></canvas>
+<video id="video" playsinline muted autoplay></video>
+
+<section id="avvio">
+  <h1>ASCII dal vivo</h1>
+  <p>La fotocamera ti ridisegna con lettere e simboli, mentre ti muovi. Il video non lascia il telefono.</p>
+  <button id="accendi">Accendi la fotocamera</button>
+  <p id="errore" role="alert"></p>
+</section>
+
+<div id="comandi" hidden>
+  <label for="dettaglio">Dettaglio
+    <input id="dettaglio" type="range" min="44" max="116" step="4" value="76">
+  </label>
+  <button id="colori" aria-pressed="false">Colori</button>
+  <button id="gira" hidden>Gira</button>
+  <p id="nota">Tocca l'immagine per nascondere i comandi</p>
+</div>
+
+<script>
+/* ------------------------------------------------------------------
+   COME FUNZIONA
+   1. Il video viene rimpicciolito: ogni carattere copre 2x3 puntini.
+   2. Di ogni puntino si misura la luce (0 = nero, 1 = bianco).
+   3. Anche ogni carattere è stato misurato allo stesso modo: "/" ha
+      inchiostro in diagonale, "_" solo in basso, "@" dappertutto.
+   4. Per ogni cella si sceglie il carattere che somiglia di più ai
+      6 puntini. Così i contorni del viso seguono la forma vera.
+   ------------------------------------------------------------------ */
+
+const REGOLE = {
+  dettaglio: 76,     // caratteri per riga su un telefono in verticale
+  contrasto: 0.75,   // quanto far risaltare occhi, naso, bocca
+  gamma: 1.45,       // più alto = ombre più vuote
+  tono: 14,          // quanto conta la luminosità rispetto alla forma
+  scia: 0.62,        // 1 = immediato, più basso = più morbido
+  sfondo: [17, 21, 28],
+  ombra: [70, 88, 124],
+  luce: [255, 243, 218]
+};
+const CARATTERI = " .`'-,:;~_^\"!|/\\()=+*<>?ilrcvxzsjtfnuoaewkYTLVXJCUZOQ0#%&8BM@W$";
+const FONT = 'ui-monospace,Menlo,Consolas,"Roboto Mono","DejaVu Sans Mono",monospace';
+
+const $ = id => document.getElementById(id);
+const schermo = $('schermo'), video = $('video');
+const gl = schermo.getContext('webgl2', { alpha: false, antialias: false });
+
+/* ---------- disegno: un solo rettangolo, i caratteri li mette la scheda grafica ---------- */
+let prog, uni = {}, texDati, texAtlante;
+const PER_RIGA = 16;
+function preparaGrafica() {
+  const V = `#version 300 es
+  void main(){ vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position = vec4(p*2.-1., 0., 1.); }`;
+  const F = `#version 300 es
+  precision highp float; precision highp int; precision highp sampler2D;
+  uniform sampler2D uDati, uAtlante; uniform ivec2 uCella; uniform int uAlto; uniform vec3 uSfondo; out vec4 o;
+  void main(){
+    ivec2 p = ivec2(gl_FragCoord.xy); p.y = uAlto - 1 - p.y;
+    ivec2 c = p / uCella, d = p - c * uCella;
+    vec4 t = texelFetch(uDati, c, 0);
+    int g = int(t.a * 255. + .5);
+    float ink = texelFetch(uAtlante, ivec2(g % ${PER_RIGA}, g / ${PER_RIGA}) * uCella + d, 0).r;
+    o = vec4(mix(uSfondo, t.rgb, ink), 1.);
+  }`;
+  const sh = (tipo, src) => {
+    const s = gl.createShader(tipo); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, V)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, F));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  for (const n of ['uDati', 'uAtlante', 'uCella', 'uAlto', 'uSfondo']) uni[n] = gl.getUniformLocation(prog, n);
+  const tex = unita => {
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unita); gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    return t;
+  };
+  texDati = tex(0); texAtlante = tex(1);
+  gl.uniform1i(uni.uDati, 0); gl.uniform1i(uni.uAtlante, 1);
+  gl.uniform3f(uni.uSfondo, ...REGOLE.sfondo.map(v => v / 255));
+  gl.bindVertexArray(gl.createVertexArray());
+}
+
+/* ---------- griglia e misura dei caratteri ---------- */
+const piccolo = document.createElement('canvas');
+const pctx = piccolo.getContext('2d', { willReadFrequently: true });
+const G = { cw: 0, ch: 0, col: 0, rig: 0, sw: 0, sh: 0 };
+let forme, medie, tabella, celle, prima, L, B, V;       // forme dei caratteri, scelta già fatta, dati per cella, luci
+
+function preparaGriglia() {
+  const dpr = Math.min(3, devicePixelRatio || 1);
+  const W = Math.max(2, Math.round(innerWidth * dpr)), H = Math.max(2, Math.round(innerHeight * dpr));
+  schermo.width = W; schermo.height = H;
+  const colonne = W <= H ? REGOLE.dettaglio : REGOLE.dettaglio * Math.min(2.6, W / H * 1.35);
+  const m = document.createElement('canvas').getContext('2d');
+  m.font = `600 100px ${FONT}`;
+  const largo100 = m.measureText('M').width || 60;
+  G.cw = Math.max(4, Math.round(W / colonne));
+  const corpo = G.cw / largo100 * 100;
+  G.ch = Math.max(6, Math.round(corpo * 1.06));
+  G.col = Math.ceil(W / G.cw); G.rig = Math.ceil(H / G.ch);
+  G.sw = G.col * 2; G.sh = G.rig * 3;
+  piccolo.width = G.sw; piccolo.height = G.sh;
+
+  // foglio con tutti i caratteri, alla misura esatta dello schermo
+  const a = document.createElement('canvas');
+  a.width = PER_RIGA * G.cw; a.height = Math.ceil(CARATTERI.length / PER_RIGA) * G.ch;
+  const c = a.getContext('2d', { willReadFrequently: true });
+  c.fillStyle = '#000'; c.fillRect(0, 0, a.width, a.height);
+  c.fillStyle = '#fff'; c.font = `600 ${corpo}px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'alphabetic';
+  [...CARATTERI].forEach((k, i) => {
+    const x = (i % PER_RIGA) * G.cw, y = Math.floor(i / PER_RIGA) * G.ch;
+    c.save(); c.beginPath(); c.rect(x, y, G.cw, G.ch); c.clip();
+    c.fillText(k, x + G.cw / 2, y + G.ch * .78); c.restore();
+  });
+  // quanto inchiostro ha ogni carattere in ciascuna delle 6 zone
+  const px = c.getImageData(0, 0, a.width, a.height).data;
+  forme = new Float32Array(CARATTERI.length * 6); medie = new Float32Array(CARATTERI.length);
+  const max = new Float32Array(6).fill(1e-6);
+  for (let i = 0; i < CARATTERI.length; i++) {
+    const x0 = (i % PER_RIGA) * G.cw, y0 = Math.floor(i / PER_RIGA) * G.ch, n = new Float32Array(6);
+    for (let y = 0; y < G.ch; y++) for (let x = 0; x < G.cw; x++) {
+      const z = Math.min(2, Math.floor(y * 3 / G.ch)) * 2 + (x * 2 >= G.cw ? 1 : 0);
+      forme[i * 6 + z] += px[((y0 + y) * a.width + x0 + x) * 4]; n[z] += 255;
+    }
+    for (let z = 0; z < 6; z++) max[z] = Math.max(max[z], forme[i * 6 + z] /= n[z] || 1);
+  }
+  // ogni zona va da 0 a 1: così anche i grigi trovano il loro carattere
+  for (let i = 0; i < forme.length; i++) { forme[i] = Math.min(1, forme[i] / max[i % 6]); medie[i / 6 | 0] += forme[i] / 6; }
+  const top = Math.max(...medie); medie = medie.map(v => v / top);
+
+  tabella = new Uint8Array(8 ** 6).fill(255);
+  celle = new Uint8Array(G.col * G.rig * 4); prima = new Uint8Array(G.col * G.rig);
+  L = new Float32Array(G.sw * G.sh); B = new Float32Array(G.sw * G.sh); V = new Float32Array(G.sw * G.sh);
+
+  gl.viewport(0, 0, W, H);
+  gl.uniform2i(uni.uCella, G.cw, G.ch); gl.uniform1i(uni.uAlto, H);
+  gl.activeTexture(gl.TEXTURE1); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+}
+
+/* ---------- dalla luce ai caratteri ---------- */
+const distanza = (g, t) => {
+  let s = 0, m = 0;
+  for (let z = 0, o = g * 6; z < 6; z++) { const d = forme[o + z] - t[z]; s += d * d; m += t[z]; }
+  m = medie[g] - m / 6; return s + REGOLE.tono * m * m;   // forma + luminosità complessiva
+};
+const t6 = new Float32Array(6), q6 = new Float32Array(6);
+function carattereMigliore(t) {
+  let chiave = 0;
+  for (let z = 0; z < 6; z++) chiave = chiave * 8 + Math.round(t[z] * 7);
+  let g = tabella[chiave];
+  if (g !== 255) return g;
+  for (let z = 5, k = chiave; z >= 0; z--) { q6[z] = (k % 8) / 7; k = Math.floor(k / 8); }
+  let best = 1e9; g = 0;
+  for (let i = 0; i < CARATTERI.length; i++) { const d = distanza(i, q6); if (d < best) { best = d; g = i; } }
+  return tabella[chiave] = g;
+}
+
+let nero = 0, bianco = 1;
+const isto = new Uint32Array(64);
+function sfoca(src, dst, w, h, r) {          // media dei vicini: serve a far risaltare i dettagli
+  const tmp = sfoca.tmp && sfoca.tmp.length === src.length ? sfoca.tmp : (sfoca.tmp = new Float32Array(src.length));
+  const passa = (a, b, n, m, passo, salto) => {
+    for (let j = 0; j < m; j++) {
+      const o = j * salto; let s = 0;
+      for (let i = -r; i <= r; i++) s += a[o + Math.min(n - 1, Math.max(0, i)) * passo];
+      for (let i = 0; i < n; i++) {
+        b[o + i * passo] = s / (2 * r + 1);
+        s += a[o + Math.min(n - 1, i + r + 1) * passo] - a[o + Math.max(0, i - r) * passo];
+      }
+    }
+  };
+  passa(src, tmp, w, h, 1, w); passa(tmp, dst, h, w, w, 1);
+}
+
+let aColori = false;
+function trasforma() {
+  const { sw, sh, col, rig } = G, px = pctx.getImageData(0, 0, sw, sh).data, n = sw * sh;
+  isto.fill(0);
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const l = (px[p] * .299 + px[p + 1] * .587 + px[p + 2] * .114) / 255;
+    L[i] += (l - L[i]) * REGOLE.scia;
+    isto[Math.min(63, L[i] * 64 | 0)]++;
+  }
+  // adatta da solo il nero e il bianco: funziona anche con poca luce
+  let c = 0, a = 0, b = 63;
+  while (a < 63 && (c += isto[a]) < n * .03) a++;
+  c = 0; while (b > 0 && (c += isto[b]) < n * .015) b--;
+  nero += (a / 64 - nero) * .12; bianco += ((b + 1) / 64 - bianco) * .12;
+  const ampiezza = Math.max(.22, bianco - nero);
+  sfoca(L, B, sw, sh, Math.max(2, Math.round(Math.min(sw, sh * .66) * .045)));
+  for (let i = 0; i < n; i++) {
+    const v = (L[i] - nero + REGOLE.contrasto * (L[i] - B[i])) / ampiezza;
+    V[i] = v <= 0 ? 0 : v >= 1 ? 1 : Math.pow(v, REGOLE.gamma);
+  }
+  const { ombra, luce } = REGOLE;
+  for (let y = 0, k = 0; y < rig; y++) for (let x = 0; x < col; x++, k++) {
+    const s = y * 3 * sw + x * 2;
+    t6[0] = V[s]; t6[1] = V[s + 1]; t6[2] = V[s + sw]; t6[3] = V[s + sw + 1]; t6[4] = V[s + 2 * sw]; t6[5] = V[s + 2 * sw + 1];
+    let g = carattereMigliore(t6);
+    // se il carattere di prima va ancora quasi bene, lo tiene: niente sfarfallio
+    if (g !== prima[k] && distanza(prima[k], t6) < distanza(g, t6) + .06) g = prima[k];
+    prima[k] = g;
+    const m = (t6[0] + t6[1] + t6[2] + t6[3] + t6[4] + t6[5]) / 6, o = k * 4;
+    if (aColori) {
+      const p = (s + sw) * 4; let r = px[p] + px[p + 4], v = px[p + 1] + px[p + 5], u = px[p + 2] + px[p + 6];
+      const gr = (r + v + u) / 3, forza = (110 + 145 * m) / Math.max(40, r, v, u);
+      for (const [j, q] of [[0, r], [1, v], [2, u]]) celle[o + j] = Math.max(0, Math.min(255, (gr + (q - gr) * 1.35) * forza));
+    } else {
+      const f = Math.pow(m, .7);
+      for (let j = 0; j < 3; j++) celle[o + j] = ombra[j] + (luce[j] - ombra[j]) * f;
+    }
+    celle[o + 3] = g;
+  }
+}
+function disegna() {
+  gl.activeTexture(gl.TEXTURE0);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, G.col, G.rig, 0, gl.RGBA, gl.UNSIGNED_BYTE, celle);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ---------- da dove arriva l'immagine ---------- */
+let accesa = false, lato = 'user';
+function copiaVideo() {                       // riempie lo schermo senza deformare, a specchio se è la frontale
+  const vw = video.videoWidth, vh = video.videoHeight; if (!vw || !vh) return false;
+  const W = G.col * G.cw, H = G.rig * G.ch, s = Math.max(W / vw, H / vh), w = W / s, h = H / s;
+  pctx.save();
+  pctx.imageSmoothingEnabled = true; pctx.imageSmoothingQuality = 'high';
+  if (lato === 'user') { pctx.translate(G.sw, 0); pctx.scale(-1, 1); }
+  pctx.drawImage(video, (vw - w) / 2, (vh - h) / 2, w, h, 0, 0, G.sw, G.sh);
+  pctx.restore(); return true;
+}
+function figuraDiProva(t) {                   // busto illuminato, finché la fotocamera è spenta
+  const w = G.sw, h = G.sh, k = Math.min(w, h * .62 * (G.ch / 3) / (G.cw / 2)), kx = k, ky = k * (G.cw / 2) / (G.ch / 3);
+  const cx = w / 2, cy = h * .3, lx = Math.sin(t * .7) * .55, ly = -.35;
+  const ovale = (x, y, rx, ry, chiaro, scuro) => {
+    pctx.save(); pctx.translate(x, y); pctx.scale(rx, ry);
+    const g = pctx.createRadialGradient(lx, ly, .05, lx * .5, ly * .4, 1.25);
+    g.addColorStop(0, `hsl(30 8% ${chiaro}%)`); g.addColorStop(1, `hsl(30 8% ${scuro}%)`);
+    pctx.fillStyle = g; pctx.beginPath(); pctx.arc(0, 0, 1, 0, 7); pctx.fill(); pctx.restore();
+  };
+  pctx.fillStyle = '#0a0a0a'; pctx.fillRect(0, 0, w, h);
+  ovale(cx, cy + ky * .86, kx * .5, ky * .42, 62, 8);
+  ovale(cx, cy + ky * .36, kx * .12, ky * .2, 44, 12);
+  ovale(cx, cy, kx * .24, ky * .33, 98, 12);
+  pctx.fillStyle = 'rgba(0,0,0,.55)';
+  for (const d of [-1, 1]) { pctx.beginPath(); pctx.ellipse(cx + d * kx * .09, cy - ky * .03, kx * .045, ky * .028, 0, 0, 7); pctx.fill(); }
+  pctx.beginPath(); pctx.ellipse(cx, cy + ky * .17, kx * .07, ky * .016, 0, 0, 7); pctx.fill();
+  pctx.fillStyle = 'rgba(0,0,0,.22)'; pctx.beginPath(); pctx.ellipse(cx - lx * kx * .03, cy + ky * .075, kx * .026, ky * .05, 0, 0, 7); pctx.fill();
+}
+
+let ultimo = -1, ultimoDisegno = -1e9;
+function ciclo(ora) {
+  requestAnimationFrame(ciclo);
+  if (accesa) {
+    if (video.readyState < 2 || video.currentTime === ultimo) return;
+    ultimo = video.currentTime;
+    if (!copiaVideo()) return;
+  } else {
+    if (ora - ultimoDisegno < 40) return;
+    ultimoDisegno = ora; figuraDiProva(fermo ? .8 : ora / 1000);
+  }
+  trasforma(); disegna();
+}
+const fermo = matchMedia('(prefers-reduced-motion:reduce)').matches;
+
+/* ---------- fotocamera ---------- */
+let flusso = null;
+const MOTIVI = {
+  NotAllowedError: 'Permesso negato. Tocca il lucchetto accanto all\'indirizzo, consenti la fotocamera e riprova.',
+  NotFoundError: 'Non trovo nessuna fotocamera su questo dispositivo.',
+  NotReadableError: 'La fotocamera è occupata da un\'altra app. Chiudila e riprova.'
+};
+async function accendi() {
+  $('errore').textContent = '';
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $('errore').textContent = 'Da qui la fotocamera non si può usare. Apri la pagina nel browser da un link https, per esempio GitHub Pages.';
+    return;
+  }
+  $('accendi').disabled = $('gira').disabled = true;
+  try {
+    flusso?.getTracks().forEach(t => t.stop());
+    flusso = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: lato }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    video.srcObject = flusso; await video.play();
+    flusso.getVideoTracks()[0].addEventListener('ended', () => spegni('La fotocamera si è spenta. Riaccendila quando vuoi.'));
+    accesa = true; ultimo = -1;
+    $('avvio').hidden = true; $('comandi').hidden = false;
+    const tutte = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    $('gira').hidden = tutte.filter(d => d.kind === 'videoinput').length < 2;
+  } catch (e) { spegni(MOTIVI[e.name] || 'La fotocamera non parte (' + e.name + '). Ricarica la pagina e riprova.'); }
+  $('accendi').disabled = $('gira').disabled = false;
+}
+function spegni(messaggio) {
+  accesa = false; flusso?.getTracks().forEach(t => t.stop()); flusso = null;
+  $('avvio').hidden = false; $('comandi').hidden = true; $('errore').textContent = messaggio;
+}
+
+/* ---------- comandi ---------- */
+$('accendi').onclick = accendi;
+$('gira').onclick = () => { lato = lato === 'user' ? 'environment' : 'user'; accendi(); };
+$('colori').onclick = e => { aColori = !aColori; e.currentTarget.setAttribute('aria-pressed', aColori); };
+$('dettaglio').oninput = e => { REGOLE.dettaglio = +e.target.value; preparaGriglia(); ultimo = -1; };
+schermo.onclick = () => $('comandi').classList.toggle('giu');
+addEventListener('resize', () => { if (gl) { preparaGriglia(); ultimo = -1; } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && accesa) video.play().catch(() => {}); });
+schermo.addEventListener('webglcontextlost', e => e.preventDefault());
+schermo.addEventListener('webglcontextrestored', () => location.reload());
+
+if (gl) { REGOLE.dettaglio = +$('dettaglio').value; preparaGrafica(); preparaGriglia(); requestAnimationFrame(ciclo); }
+else { $('accendi').disabled = true; $('errore').textContent = 'Questo browser è troppo vecchio per la pagina. Prova con Chrome o Safari aggiornati.'; }
+</script>
+</body>
+</html>
